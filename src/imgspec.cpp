@@ -1306,11 +1306,13 @@ static bool parseHeif(Reader& r, ImageInfo& m) {
     m.compression = (m.format == "avif") ? "av1" : "hevc";
     m.detail("majorBrand", brand);
 
-    std::function<void(uint64_t, uint64_t, int)> scan =
-        [&](uint64_t start, uint64_t end, int depth) {
-            if (depth > 8) return;
+    uint32_t primaryId = 0;
+    std::vector<ImageInfo> properties;
+    std::map<uint32_t, std::vector<unsigned>> associations;
+    std::function<void(uint64_t, uint64_t, const std::string&)> scan =
+        [&](uint64_t start, uint64_t end, const std::string& parent) {
             uint64_t pos = start;
-            while (pos + 8 <= end && pos + 8 <= r.fileSize) {
+            while (pos <= end && end - pos >= 8) {
                 uint8_t hdr[8];
                 if (!r.readAt(pos, hdr, 8)) return;
                 uint64_t size = be32(hdr);
@@ -1318,45 +1320,85 @@ static bool parseHeif(Reader& r, ImageInfo& m) {
                 uint64_t headerLen = 8;
                 if (size == 1) {
                     uint8_t ext[8];
-                    if (!r.readAt(pos + 8, ext, 8)) return;
+                    if (end - pos < 16 || !r.readAt(pos + 8, ext, 8)) return;
                     size = be64(ext);
                     headerLen = 16;
                 } else if (size == 0) {
                     size = end - pos;
                 }
-                if (size < headerLen) return;
+                if (size < headerLen || size > end - pos) return;
                 uint64_t body = pos + headerLen;
-                uint64_t boxEnd = std::min(pos + size, end);
-                if (type == "meta") {
-                    scan(body + 4, boxEnd, depth + 1);  // version/flags
-                } else if (type == "iprp" || type == "ipco") {
-                    scan(body, boxEnd, depth + 1);
-                } else if (type == "ispe" && boxEnd - body >= 12) {
-                    std::vector<uint8_t> b;
-                    if (r.readBytes(body, 12, b) && !m.width) {
-                        m.width = be32(&b[4]);
-                        m.height = be32(&b[8]);
+                uint64_t boxEnd = pos + size;
+                if (parent.empty() && type == "meta" && boxEnd - body >= 4) {
+                    scan(body + 4, boxEnd, type);
+                } else if ((parent == "meta" && type == "iprp") ||
+                           (parent == "iprp" && type == "ipco")) {
+                    scan(body, boxEnd, type);
+                } else if (parent == "meta" && type == "pitm") {
+                    uint8_t b[8];
+                    if (boxEnd - body >= 6 && r.readAt(body, b, 6)) {
+                        if (b[0] == 0) primaryId = be16(b + 4);
+                        if (b[0] == 1 && boxEnd - body >= 8 && r.readAt(body, b, 8))
+                            primaryId = be32(b + 4);
                     }
-                } else if (type == "pixi" && boxEnd - body >= 5) {
-                    std::vector<uint8_t> b;
-                    if (r.readBytes(body, std::min<uint64_t>(boxEnd - body, 32), b) &&
-                        b.size() >= 5) {
-                        int numChannels = b[4];
-                        m.channels = numChannels;
-                        if (static_cast<int>(b.size()) > 5) m.bitDepth = b[5];
+                } else if (parent == "iprp" && type == "ipma") {
+                    uint8_t b[8];
+                    if (boxEnd - body < 8 || !r.readAt(body, b, 8) || b[0] > 1)
+                        return;
+                    const unsigned idSize = b[0] == 0 ? 2 : 4;
+                    const unsigned indexSize = (b[3] & 1) ? 2 : 1;
+                    const uint32_t entries = be32(b + 4);
+                    uint64_t offset = body + 8;
+                    for (uint32_t i = 0; i < entries; ++i) {
+                        if (boxEnd - offset < idSize + 1 ||
+                            !r.readAt(offset, b, idSize + 1)) return;
+                        uint32_t id = idSize == 2 ? be16(b) : be32(b);
+                        unsigned count = b[idSize];
+                        offset += idSize + 1;
+                        if (boxEnd - offset < count * indexSize) return;
+                        auto& indices = associations[id];
+                        for (unsigned j = 0; j < count; ++j) {
+                            if (!r.readAt(offset, b, indexSize)) return;
+                            unsigned index = indexSize == 2 ? be16(b) & 0x7fff : b[0] & 0x7f;
+                            if (index) indices.push_back(index);
+                            offset += indexSize;
+                        }
                     }
-                } else if (type == "irot" && boxEnd - body >= 1) {
-                    uint8_t v = 0;
-                    if (r.readAt(body, &v, 1))
-                        m.detail("rotationDegrees",
-                                 static_cast<long long>((v & 0x03) * 90));
-                } else if (type == "colr") {
-                    m.detail("hasColorBox", true);
+                } else if (parent == "ipco") {
+                    ImageInfo& property = properties.emplace_back();
+                    uint8_t b[12];
+                    if (type == "ispe" && boxEnd - body >= 12 && r.readAt(body, b, 12)) {
+                        property.width = be32(b + 4);
+                        property.height = be32(b + 8);
+                    } else if (type == "pixi" && boxEnd - body >= 6 &&
+                               r.readAt(body, b, 6) && b[4] && boxEnd - body >= 5u + b[4]) {
+                        property.channels = b[4];
+                        property.bitDepth = b[5];
+                    } else if (type == "irot" && boxEnd - body >= 1 && r.readAt(body, b, 1)) {
+                        property.detail("rotationDegrees", static_cast<long long>((b[0] & 3) * 90));
+                    } else if (type == "colr") {
+                        property.detail("hasColorBox", true);
+                    }
                 }
                 pos += size;
             }
         };
-    scan(0, r.fileSize, 0);
+    scan(0, r.fileSize, "");
+    auto primary = associations.find(primaryId);
+    if (!primaryId || primary == associations.end()) return false;
+    for (unsigned index : primary->second) {
+        if (index > properties.size()) return false;
+        const ImageInfo& property = properties[index - 1];
+        if (property.width && property.height) {
+            m.width = property.width;
+            m.height = property.height;
+        }
+        if (property.channels) {
+            m.channels = property.channels;
+            m.bitDepth = property.bitDepth;
+        }
+        m.details.insert(m.details.end(), property.details.begin(), property.details.end());
+    }
     if (!m.width || !m.height) return false;
     if (!m.channels) m.channels = 3;
     if (!m.bitDepth) m.bitDepth = 8;
@@ -1829,18 +1871,63 @@ static int runCapture(const std::vector<std::string>& args, std::string& output)
         if (i) cmd += L" ";
         cmd += L"\"";
         std::wstring a = utf8ToWide(args[i]);
+        size_t backslashes = 0;
         for (wchar_t c : a) {
-            if (c == L'"') cmd += L"\\\"";
-            else cmd += c;
+            if (c == L'\\') {
+                ++backslashes;
+                continue;
+            }
+            cmd.append(c == L'"' ? backslashes * 2 + 1 : backslashes, L'\\');
+            cmd += c;
+            backslashes = 0;
         }
+        cmd.append(backslashes * 2, L'\\');
         cmd += L"\"";
     }
-    cmd += L" 2>&1";
-    FILE* pipe = _wpopen(cmd.c_str(), L"rt");
-    if (!pipe) return -1;
+    SECURITY_ATTRIBUTES attributes{sizeof(attributes), nullptr, TRUE};
+    HANDLE readPipe = nullptr;
+    HANDLE writePipe = nullptr;
+    if (!CreatePipe(&readPipe, &writePipe, &attributes, 0)) return -1;
+    if (!SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0)) {
+        CloseHandle(readPipe);
+        CloseHandle(writePipe);
+        return -1;
+    }
+    HANDLE input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               &attributes, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (input == INVALID_HANDLE_VALUE) {
+        CloseHandle(readPipe);
+        CloseHandle(writePipe);
+        return -1;
+    }
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = input;
+    startup.hStdOutput = writePipe;
+    startup.hStdError = writePipe;
+    PROCESS_INFORMATION process{};
+    std::wstring executable = utf8ToWide(args.front());
+    BOOL started = CreateProcessW(executable.c_str(), cmd.data(), nullptr, nullptr,
+                                  TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
+    CloseHandle(input);
+    CloseHandle(writePipe);
+    if (!started) {
+        CloseHandle(readPipe);
+        return -1;
+    }
+    CloseHandle(process.hThread);
     char buf[4096];
-    while (std::fgets(buf, sizeof(buf), pipe)) output += buf;
-    return _pclose(pipe);
+    DWORD count = 0;
+    while (ReadFile(readPipe, buf, sizeof(buf), &count, nullptr))
+        output.append(buf, count);
+    const DWORD readError = GetLastError();
+    CloseHandle(readPipe);
+    DWORD exitCode = 0;
+    bool finished = WaitForSingleObject(process.hProcess, INFINITE) == WAIT_OBJECT_0 &&
+                    GetExitCodeProcess(process.hProcess, &exitCode);
+    CloseHandle(process.hProcess);
+    return finished && readError == ERROR_BROKEN_PIPE ? static_cast<int>(exitCode) : -1;
 #else
     std::string cmd;
     for (size_t i = 0; i < args.size(); ++i) {
@@ -2223,13 +2310,26 @@ static int run(const Options& opt, const std::string& argv0) {
 
     std::string json = toJson(results, opt.pretty);
     if (!opt.outputPath.empty()) {
-        std::ofstream out(pathFromUtf8(opt.outputPath), std::ios::binary);
+        const fs::path outputPath = pathFromUtf8(opt.outputPath);
+        for (const auto& result : results) {
+            std::error_code ec;
+            if (fs::equivalent(outputPath, pathFromUtf8(result.file), ec)) {
+                std::cerr << "error: output would overwrite input \"" << result.file << "\"\n";
+                return 2;
+            }
+        }
+        std::ofstream out(outputPath, std::ios::binary);
         if (!out) {
             std::cerr << "error: cannot write to \"" << opt.outputPath << "\"\n";
             return 2;
         }
         out << json;
         if (!opt.pretty) out << "\n";
+        out.close();
+        if (!out) {
+            std::cerr << "error: cannot finish writing to \"" << opt.outputPath << "\"\n";
+            return 2;
+        }
     } else {
         std::cout << json;
         if (!opt.pretty) std::cout << "\n";
